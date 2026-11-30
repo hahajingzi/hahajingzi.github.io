@@ -1,188 +1,304 @@
-window.addEventListener('load', () => {
-  let loadFlag = false
-  let dataObj = []
-  const $searchMask = document.getElementById('search-mask')
 
-  const openSearch = () => {
-    const bodyStyle = document.body.style
-    bodyStyle.width = '100%'
-    bodyStyle.overflow = 'hidden'
-    btf.animateIn($searchMask, 'to_show 0.5s')
-    btf.animateIn(document.querySelector('#local-search .search-dialog'), 'titleScale 0.5s')
-    setTimeout(() => { document.querySelector('#local-search-input input').focus() }, 100)
-    if (!loadFlag) {
-      search()
-      loadFlag = true
+(() => {
+  'use strict';
+
+  const config = window.MEILISEARCH_CONFIG;
+
+  if (!config || !config.host || !config.index || !config.apiKey) {
+    console.error('[Meilisearch] 配置缺失，请检查 meilisearch-config.js');
+    return;
+  }
+
+  const host = config.host.replace(/\/+$/, '');
+  const endpoint = `${host}/indexes/${encodeURIComponent(config.index)}/search`;
+
+  let debounceTimer = null;
+  let activeController = null;
+
+  const escapeRegExp = (value) =>
+    value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  function highlightText(element, title, query) {
+    const terms = query.trim().split(/\s+/).filter(Boolean);
+
+    if (!terms.length) {
+      element.textContent = title;
+      return;
     }
-    // shortcut: ESC
-    document.addEventListener('keydown', function f (event) {
-      if (event.code === 'Escape') {
-        closeSearch()
-        document.removeEventListener('keydown', f)
+
+    const pattern = new RegExp(
+      `(${terms.map(escapeRegExp).join('|')})`,
+      'gi'
+    );
+
+    let lastIndex = 0;
+    let match;
+
+    while ((match = pattern.exec(title)) !== null) {
+      element.appendChild(
+        document.createTextNode(title.slice(lastIndex, match.index))
+      );
+
+      const span = document.createElement('span');
+      span.className = 'search-keyword';
+      span.textContent = match[0];
+      element.appendChild(span);
+
+      lastIndex = pattern.lastIndex;
+    }
+
+    element.appendChild(document.createTextNode(title.slice(lastIndex)));
+  }
+
+  function safeUrl(value) {
+    try {
+      const url = new URL(value, window.location.origin);
+
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return null;
       }
-    })
+
+      return url.href;
+    } catch {
+      return null;
+    }
   }
 
-  const closeSearch = () => {
-    const bodyStyle = document.body.style
-    bodyStyle.width = ''
-    bodyStyle.overflow = ''
-    btf.animateOut(document.querySelector('#local-search .search-dialog'), 'search_close .5s')
-    btf.animateOut($searchMask, 'to_hide 0.5s')
+  function showMessage(container, message) {
+    const p = document.createElement('p');
+    p.className = 'search-message';
+    p.textContent = message;
+    container.replaceChildren(p);
   }
 
-  const searchClickFn = () => {
-    document.querySelector('#search-button > .search').addEventListener('click', openSearch)
+  function renderResults(container, hits, query) {
+    container.replaceChildren();
+
+    if (!hits.length) {
+      showMessage(container, '没有找到相关文章');
+      return;
+    }
+
+    const list = document.createElement('div');
+    list.className = 'search-result-list';
+
+    hits.forEach((hit) => {
+      const url = safeUrl(hit.url);
+      if (!url || typeof hit.title !== 'string') return;
+
+      const item = document.createElement('div');
+      item.className = 'local-search__hit-item';
+
+      const link = document.createElement('a');
+      link.className = 'search-result-title';
+      link.href = url;
+
+      highlightText(link, hit.title, query);
+
+      item.appendChild(link);
+      list.appendChild(item);
+    });
+
+    if (!list.children.length) {
+      showMessage(container, '没有有效的搜索结果');
+      return;
+    }
+
+    container.appendChild(list);
   }
 
-  const searchClickFnOnce = () => {
-    document.querySelector('#local-search .search-close-button').addEventListener('click', closeSearch)
-    $searchMask.addEventListener('click', closeSearch)
-    if (GLOBAL_CONFIG.localSearch.preload) dataObj = fetchData(GLOBAL_CONFIG.localSearch.path)
+  async function performSearch(query) {
+    const results = document.getElementById('local-search-results');
+    const status = document.getElementById('loading-status');
+
+    if (!results) return;
+
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+
+    if (!query.trim()) {
+      results.replaceChildren();
+      if (status) status.textContent = '';
+      return;
+    }
+
+    activeController = new AbortController();
+
+    if (status) status.textContent = '搜索中…';
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${config.apiKey}`
+        },
+        body: JSON.stringify({
+          q: query,
+          limit: 20,
+          attributesToRetrieve: ['id', 'title', 'url']
+        }),
+        signal: activeController.signal
+      });
+
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const data = await response.json();
+
+      if (
+        document.querySelector('#local-search-input input')
+          ?.value.trim() !== query.trim()
+      ) {
+        return;
+      }
+
+      renderResults(results, data.hits || [], query);
+
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+
+      console.error('[Meilisearch] 搜索失败：', error);
+      showMessage(results, '搜索请求失败，请稍后重试');
+    } finally {
+      if (status) status.textContent = '';
+    }
   }
 
-  // check url is json or not
-  const isJson = url => {
-    const reg = /\.json$/
-    return reg.test(url)
+  function scheduleSearch() {
+    const input = document.querySelector('#local-search-input input');
+    if (!input) return;
+
+    clearTimeout(debounceTimer);
+
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+
+    const query = input.value.trim();
+
+    if (!query) {
+      const results = document.getElementById('local-search-results');
+      const status = document.getElementById('loading-status');
+
+      if (results) results.replaceChildren();
+      if (status) status.textContent = '';
+      return;
+    }
+
+    debounceTimer = setTimeout(() => {
+      performSearch(query);
+    }, 250);
   }
 
-  const fetchData = async (path) => {
-    let data = []
-    const response = await fetch(path)
-    if (isJson(path)) {
-      data = await response.json()
-    } else {
-      const res = await response.text()
-      const t = await new window.DOMParser().parseFromString(res, 'text/xml')
-      const a = await t
-      data = [...a.querySelectorAll('entry')].map(item =>{
-        return {
-          title: item.querySelector('title').textContent,
-          content: item.querySelector('content') && item.querySelector('content').textContent,
-          url: item.querySelector('url').textContent
+  // 打开搜索弹窗
+  function openSearch() {
+    const modal = document.getElementById('local-search');
+    const mask = document.getElementById('search-mask');
+    const dialog = document.querySelector('#local-search .search-dialog');
+    const searchWrap = document.querySelector('#local-search .search-wrap');
+    const input = document.querySelector('#local-search-input input');
+
+    if (modal) modal.style.display = 'block';
+    if (mask) mask.style.display = 'block';
+    if (dialog) dialog.style.display = 'block';
+    if (searchWrap) searchWrap.style.display = 'block';
+
+    if (input) {
+      input.focus();
+      scheduleSearch();
+    }
+  }
+
+  // 关闭搜索弹窗
+  function closeSearch() {
+    const modal = document.getElementById('local-search');
+    const mask = document.getElementById('search-mask');
+    const dialog = document.querySelector('#local-search .search-dialog');
+    const searchWrap = document.querySelector('#local-search .search-wrap');
+    const input = document.querySelector('#local-search-input input');
+
+    if (modal) modal.style.display = 'none';
+    if (mask) mask.style.display = 'none';
+    if (dialog) dialog.style.display = 'none';
+    if (searchWrap) searchWrap.style.display = 'none';
+
+    clearTimeout(debounceTimer);
+
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
+
+    if (input) input.value = '';
+
+    const results = document.getElementById('local-search-results');
+    const status = document.getElementById('loading-status');
+
+    if (results) results.replaceChildren();
+    if (status) status.textContent = '';
+  }
+
+  function initialize() {
+    const input = document.querySelector('#local-search-input input');
+    const loading = document.getElementById('loading-database');
+
+    if (loading) loading.style.display = 'none';
+
+    if (input && !input.dataset.meilisearchBound) {
+      input.dataset.meilisearchBound = 'true';
+      input.addEventListener('input', scheduleSearch);
+    }
+
+    document.addEventListener('click', (event) => {
+      if (event.target.closest('#search-button > .search')) {
+        event.preventDefault();
+        openSearch();
+      }
+
+      if (event.target.closest('#local-search .search-close-button')) {
+        closeSearch();
+      }
+
+      if (event.target.id === 'search-mask') {
+        closeSearch();
+      }
+    });
+
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        const modal = document.getElementById('local-search');
+
+        if (modal && modal.style.display !== 'none') {
+          closeSearch();
         }
-      })
-    }
-    if (response.ok) {
-      const $loadDataItem = document.getElementById('loading-database')
-      $loadDataItem.nextElementSibling.style.display = 'block'
-      $loadDataItem.remove()
-    }
-    return data
-  }
+      }
+    });
 
-  const search = () => {
-    if (!GLOBAL_CONFIG.localSearch.preload) {
-      dataObj = fetchData(GLOBAL_CONFIG.localSearch.path)
-    }
+    if (window.pjax) {
+      document.addEventListener('pjax:complete', () => {
+        const currentInput = document.querySelector('#local-search-input input');
 
-    const $input = document.querySelector('#local-search-input input')
-    const $resultContent = document.getElementById('local-search-results')
-    const $loadingStatus = document.getElementById('loading-status')
-
-    $input.addEventListener('input', function () {
-      const keywords = this.value.trim().toLowerCase().split(/[\s]+/)
-      if (keywords[0] !== '') $loadingStatus.innerHTML = '<i class="fas fa-spinner fa-pulse"></i>'
-
-      $resultContent.innerHTML = ''
-      let str = '<div class="search-result-list">'
-      if (keywords.length <= 0) return
-      let count = 0
-      // perform local searching
-      dataObj.then(data => {
-        data.forEach(data => {
-          let isMatch = true
-          let dataTitle = data.title ? data.title.trim().toLowerCase() : ''
-          const dataContent = data.content ? data.content.trim().replace(/<[^>]+>/g, '').toLowerCase() : ''
-          const dataUrl = data.url.startsWith('/') ? data.url : GLOBAL_CONFIG.root + data.url
-          let indexTitle = -1
-          let indexContent = -1
-          let firstOccur = -1
-          // only match articles with not empty titles and contents
-          if (dataTitle !== '' || dataContent !== '') {
-            keywords.forEach((keyword, i) => {
-              indexTitle = dataTitle.indexOf(keyword)
-              indexContent = dataContent.indexOf(keyword)
-              if (indexTitle < 0 && indexContent < 0) {
-                isMatch = false
-              } else {
-                if (indexContent < 0) {
-                  indexContent = 0
-                }
-                if (i === 0) {
-                  firstOccur = indexContent
-                }
-              }
-            })
-          } else {
-            isMatch = false
-          }
-
-          // show search results
-          if (isMatch) {
-            if (firstOccur >= 0) {
-              // cut out 130 characters
-              // let start = firstOccur - 30 < 0 ? 0 : firstOccur - 30
-              // let end = firstOccur + 50 > dataContent.length ? dataContent.length : firstOccur + 50
-              let start = firstOccur - 30
-              let end = firstOccur + 100
-              let pre = ''
-              let post = ''
-
-              if (start < 0) {
-                start = 0
-              }
-
-              if (start === 0) {
-                end = 100
-              } else {
-                pre = '...'
-              }
-
-              if (end > dataContent.length) {
-                end = dataContent.length
-              } else {
-                post = '...'
-              }
-
-              let matchContent = dataContent.substring(start, end)
-
-              // highlight all keywords
-              keywords.forEach(keyword => {
-                const regS = new RegExp(keyword, 'gi')
-                matchContent = matchContent.replace(regS, '<span class="search-keyword">' + keyword + '</span>')
-                dataTitle = dataTitle.replace(regS, '<span class="search-keyword">' + keyword + '</span>')
-              })
-
-              str += '<div class="local-search__hit-item"><a href="' + dataUrl + '" class="search-result-title">' + dataTitle + '</a>'
-              count += 1
-
-              if (dataContent !== '') {
-                str += '<p class="search-result">' + pre + matchContent + post + '</p>'
-              }
-            }
-            str += '</div>'
-          }
-        })
-        if (count === 0) {
-          str += '<div id="local-search__hits-empty">' + GLOBAL_CONFIG.localSearch.languages.hits_empty.replace(/\$\{query}/, this.value.trim()) +
-            '</div>'
+        if (currentInput && !currentInput.dataset.meilisearchBound) {
+          currentInput.dataset.meilisearchBound = 'true';
+          currentInput.addEventListener('input', scheduleSearch);
         }
-        str += '</div>'
-        $resultContent.innerHTML = str
-        if (keywords[0] !== '') $loadingStatus.innerHTML = ''
-        window.pjax && window.pjax.refresh($resultContent)
-      })
-    })
+
+        const loadingElement = document.getElementById('loading-database');
+        if (loadingElement) loadingElement.style.display = 'none';
+      });
+    }
+
+    console.log('[Meilisearch] Butterfly 标题搜索已初始化');
   }
 
-  searchClickFn()
-  searchClickFnOnce()
-
-  // pjax
-  window.addEventListener('pjax:complete', () => {
-    !btf.isHidden($searchMask) && closeSearch()
-    searchClickFn()
-  })
-})
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initialize, { once: true });
+  } else {
+    initialize();
+  }
+})();
